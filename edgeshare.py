@@ -4,45 +4,54 @@
 Move the cursor off the laptop's RIGHT edge -> it continues on the tablet.
 Push off the tablet's LEFT edge -> back to the laptop at the same height.
 Emergency return: Ctrl+Alt+Esc.
+Zoom (pinch) on the tablet: Ctrl + scroll wheel.
 
 Nothing is installed on the tablet: a virtual USB mouse/keyboard is created
 through /dev/uhid over the Wireless-debugging adb shell, and removed on exit.
 """
-import ctypes as C, ctypes.util, os, re, select, struct, subprocess, sys, threading, time
+import ctypes as C, ctypes.util, os, queue, re, select, struct, subprocess, sys, threading, time
 
 SPEED = float(os.environ.get("EDGE_SPEED", "0.45"))   # tablet counts per laptop pixel
 GAIN = 2.2            # tablet pixels per count; starting guess, learned while running
 DEAD_TOP = 40         # px at top/bottom of laptop's right edge that never cross
 DEAD_BOTTOM = 20
 RETURN_PUSH = 12      # tablet px of push past the left edge before returning
+PINCH_STEP = 160      # tablet px the fingers spread/close per scroll notch
 
 # ---------------------------------------------------------------- tablet side
 TABLET_SH = r'''
-P=/data/local/tmp/edgeshare.pid; F=/data/local/tmp/edgeshare_on
-[ -f $P ] && kill $(cat $P) 2>/dev/null
+P=/data/local/tmp/edgeshare.pid; F=/data/local/tmp/edgeshare_on; S=/data/local/tmp/edgeshare_slow
+[ -f $P ] && kill $(cat $P) 2>/dev/null; rm -f $F $S
 ( while :; do
-    if [ -e $F ]; then
+    if [ -e $F ] || [ -e $S ]; then
       dumpsys input | grep -o -E 'port=[0-9]+, orientation=[0-9]|MOUSE\) at \([0-9.]+, [0-9.]+\)'
-      echo E; sleep 0.12
+      echo E; if [ -e $F ]; then sleep 0.12; else sleep 0.45; fi
     else sleep 0.2; echo H || exit; fi
   done ) &
 echo "$$ $!" > $P
-exec 3>/dev/uhid 5>/dev/uhid
+exec 3>/dev/uhid 5>/dev/uhid 6>/dev/uhid
 while IFS= read -r l; do
   case $l in
     M*) print -nu3 "${l#M}";;
     C*) print -nu5 "${l#C}";;
-    ON) touch $F;;
-    OFF) rm -f $F;;
+    T*) print -nu6 "${l#T}";;
+    ON) touch $F; rm -f $S;;
+    SLOW) touch $S; rm -f $F;;
+    OFF) rm -f $F $S;;
     PING) echo PONG;;
   esac
 done
-rm -f $F $P
+rm -f $F $S $P
 '''
 
 MOUSE_RD = bytes.fromhex(
     "05010902a1010901a100" "05091901290515002501950575018102" "950175038101"
     "05010930093116018026ff7f751095028106" "09381581257f750895018106" "c0c0")
+# 2-finger touchscreen (hid-multitouch), no feature reports so it binds instantly
+_FINGER = ("0922a102" "0942150025017501950181027507950181 03" "09512 57f750895018102"
+           "0501093015 0026ff7f7510950181020931 8102" "c0").replace(" ", "")
+TOUCH_RD = bytes.fromhex("050d0904a101" + _FINGER + "050d" + _FINGER +
+                         "050d0954150025027508950181 02c0".replace(" ", ""))
 KBD_RD = bytes.fromhex(
     "05010906a101050719e029e71500250175019508810295017508810195067508"
     "150026ff00050719002aff008100c0")
@@ -72,25 +81,27 @@ class Tablet:
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   text=True, bufsize=1)
         self.lock = threading.Lock()
-        self.kbd_ready = threading.Event()
         self.pong = threading.Event()
         self.on_pos = None
         self.mods = 0; self.held = []
         threading.Thread(target=self._reader, daemon=True).start()
         self.line("M" + esc(uhid_create("edgeshare-mouse", MOUSE_RD, 0x7ab1)))
         self.line("C" + esc(uhid_create("edgeshare-kbd", KBD_RD, 0x7ab2)))
-        self.kbd_ready.set()
+        self.line("T" + esc(uhid_create("edgeshare-touch", TOUCH_RD, 0x7ab3)))
 
     def line(self, s):
-        with self.lock:
-            self.p.stdin.write(s + "\n"); self.p.stdin.flush()
+        try:
+            with self.lock:
+                self.p.stdin.write(s + "\n"); self.p.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            print("edgeshare: lost connection to the tablet", file=sys.stderr)
+            os._exit(1)
 
     def _reader(self):
         orient, pos = None, None
         for l in self.p.stdout:
             l = l.strip()
-            if l == "KBD": self.kbd_ready.set()
-            elif l == "PONG": self.pong.set()
+            if l == "PONG": self.pong.set()
             elif l.startswith("port="): orient = int(l[-1])
             elif l.startswith("MOUSE") and pos is None:
                 m = re.search(r"\(([\d.]+), ([\d.]+)\)", l)
@@ -116,6 +127,18 @@ class Tablet:
             elif not down and u in self.held: self.held.remove(u)
         rep = bytes([self.mods, 0] + self.held + [0] * (6 - len(self.held)))
         self.line("C" + esc(struct.pack("<IH", 12, 8) + rep))
+
+    def touch(self, fingers):
+        """fingers: list of up to 2 (x, y) in 0..32767 device units; [] = all lifted"""
+        rep = b""
+        for i in range(2):
+            if i < len(fingers):
+                x, y = fingers[i]
+                rep += struct.pack("<BBHH", 1, i, max(0, min(32767, int(x))), max(0, min(32767, int(y))))
+            else:
+                rep += struct.pack("<BBHH", 0, i, 0, 0)
+        rep += bytes([len(fingers)])
+        self.line("T" + esc(struct.pack("<IH", 12, len(rep)) + rep))
 
     def ping_ms(self):
         self.pong.clear(); t = time.perf_counter(); self.line("PING")
@@ -168,9 +191,13 @@ class Share:
         self.ax = self.ay = 0.0                  # fractional count accumulators
         self.buttons = 0; self.keys = set()
         self.recent = []                         # (time, dx_px, dy_px) sent, for prediction
-        self.polling = False; self.last_send = 0.0
+        self.polling = 0; self.last_send = 0.0
+        self.real = (0.0, 1e9)   # (time, lx) of last real reading
         self.prev_read = None; self.skip_until = 0.0
+        self.plock = threading.Lock()
         threading.Thread(target=self._keepalive, daemon=True).start()
+        self.pinches = queue.Queue()
+        threading.Thread(target=self._pincher, daemon=True).start()
         tab.on_pos = self.on_pos
         # start from a known spot: tablet cursor to top-left
         tab.mouse(-32767, -32767)
@@ -181,15 +208,39 @@ class Share:
             if self.on_tablet and time.monotonic() - self.last_send > 0.02:
                 self.t.line("H")
 
-    def set_polling(self, on):
-        if on != self.polling:
-            self.polling = on; self.t.line("ON" if on else "OFF")
+    def to_touch(self, lx, ly):                  # tablet logical px -> touchscreen units
+        pw, ph = self.pw, self.ph
+        px, py = {0: (lx, ly), 1: (pw - ly, lx), 2: (pw - lx, ph - ly), 3: (ly, ph - lx)}[self.orient]
+        return px / pw * 32767, py / ph * 32767
+
+    def _pincher(self):                          # two-finger pinch at the cursor, per scroll notch
+        while True:
+            zoom_in = self.pinches.get()
+            LW, LH = self.lsize()
+            cx = max(PINCH_STEP + 60, min(LW - PINCH_STEP - 60, self.lx))
+            cy = max(60, min(LH - 60, self.ly))
+            a, b = (40, 40 + PINCH_STEP) if zoom_in else (40 + PINCH_STEP, 40)
+            steps = 6
+            for i in range(steps + 1):
+                d = a + (b - a) * i / steps
+                self.t.touch([self.to_touch(cx - d, cy), self.to_touch(cx + d, cy)])
+                time.sleep(0.008)
+            self.t.touch([]); self.last_send = time.monotonic()
+            time.sleep(0.03)
+
+    def set_polling(self, mode):                 # 0 off, 1 slow (far from edge), 2 fast
+        if mode != self.polling:
+            self.polling = mode; self.t.line(("OFF", "SLOW", "ON")[mode])
 
     # tablet logical size for current rotation
     def lsize(self):
         return (self.ph, self.pw) if self.orient % 2 else (self.pw, self.ph)
 
     def on_pos(self, orient, p):                 # called from reader thread
+        with self.plock: self._on_pos(orient, p)
+
+    def _on_pos(self, orient, p):
+        if not self.on_tablet: return
         px, py = p
         self.orient = orient
         lx, ly = {0: (px, py), 1: (py, self.pw - px),
@@ -201,8 +252,8 @@ class Share:
             t0, x0 = self.prev_read        # counts sent between the two samples -> real gain
             cnt = sum(d[1] for d in self.recent if t0 - 0.04 < d[0] <= cut)
             if abs(cnt) > 40 and (lx - x0) * cnt > 0:
-                GAIN = max(1.0, min(6.0, 0.7 * GAIN + 0.3 * (lx - x0) / cnt))
-        self.prev_read = (now, lx)
+                GAIN = max(1.5, min(4.0, 0.85 * GAIN + 0.15 * (lx - x0) / cnt))
+        self.prev_read = (now, lx); self.real = (now, lx)
         rdx = GAIN * sum(d[1] for d in self.recent if d[0] > cut)
         rdy = GAIN * sum(d[2] for d in self.recent if d[0] > cut)
         LW, LH = self.lsize()
@@ -224,17 +275,18 @@ class Share:
         self.cx, self.cy = self.W // 2, self.H // 2
         X.XWarpPointer(self.d, 0, self.root, 0, 0, 0, 0, self.cx, self.cy); X.XFlush(self.d)
         self.on_tablet = True; self.overshoot = 0; self.recent = []; self.prev_read = None
+        self.real = (time.monotonic(), 0.0)          # we just placed it at the left edge
         self.skip_until = time.monotonic() + 0.1   # drop motion until the recenter lands
         LW, LH = self.lsize()
         target = y / self.H * LH
         self.t.mouse(-32767, (target - self.ly) / GAIN)   # to left edge, at matching height
         self.lx, self.ly = 0.0, target
-        self.set_polling(True)
+        self.set_polling(2)
 
     def leave(self):
         if self.buttons: self.buttons = 0; self.t.mouse()
         for k in list(self.keys): self.t.key(k, False)
-        self.keys.clear(); self.set_polling(False)
+        self.keys.clear(); self.set_polling(0)
         X.XUngrabKeyboard(self.d, 0); X.XUngrabPointer(self.d, 0)
         LW, LH = self.lsize()
         X.XWarpPointer(self.d, 0, self.root, 0, 0, 0, 0, self.W - 3, int(self.ly / LH * self.H))
@@ -256,18 +308,22 @@ class Share:
         self.ax -= sx; self.ay -= sy
         if sx or sy:
             self.t.mouse(sx, sy, self.buttons); self.last_send = time.monotonic()
-            gx, gy = sx * GAIN, sy * GAIN
-            now = time.monotonic()
-            self.recent = [r for r in self.recent if r[0] > now - 1.0] + [(now, sx, sy)]
-            LW, LH = self.lsize()
-            nx = self.lx + gx
-            if nx < 0 and gx < 0: self.overshoot += -nx
-            elif gx > 0: self.overshoot = 0
-            self.lx = max(0, min(LW - 1, nx)); self.ly = max(0, min(LH - 1, self.ly + gy))
-            if self.overshoot > RETURN_PUSH and not self.buttons:
-                self.leave()
-            else:
-                self.set_polling(self.lx < 500)    # only read real position near the edge
+            with self.plock: back = self._predict(sx, sy)
+            if back: self.leave()
+            else: self.set_polling(2 if self.lx < 500 else 1)   # read real position often near the edge
+
+    def _predict(self, sx, sy):                  # returns True when we should go back to the laptop
+        gx, gy = sx * GAIN, sy * GAIN
+        now = time.monotonic()
+        self.recent = [r for r in self.recent if r[0] > now - 1.0] + [(now, sx, sy)]
+        LW, LH = self.lsize()
+        nx = self.lx + gx
+        if nx < 0 and gx < 0: self.overshoot += -nx
+        elif gx > 0: self.overshoot = 0
+        self.lx = max(0, min(LW - 1, nx)); self.ly = max(0, min(LH - 1, self.ly + gy))
+        rt, rlx = self.real
+        confirmed = time.monotonic() - rt < 0.5 and rlx < 400
+        return not self.buttons and ((self.overshoot > RETURN_PUSH and confirmed) or self.overshoot > 600)
 
     def run(self):
         fd = X.XConnectionNumber(self.d); ev = XEvent(); prev_x = 0
@@ -287,7 +343,9 @@ class Share:
                 elif e.type in (ButtonPress, ButtonRelease):
                     b = e.code
                     if b in (4, 5):
-                        if e.type == ButtonPress: self.t.mouse(0, 0, self.buttons, 1 if b == 4 else -1)
+                        if e.type == ButtonPress and (e.state & 0x04) and self.pinches.qsize() < 4:
+                            self.pinches.put(b == 4)           # Ctrl+scroll = pinch zoom
+                        elif e.type == ButtonPress: self.t.mouse(0, 0, self.buttons, 1 if b == 4 else -1)
                     elif b in BTN_BIT:
                         if e.type == ButtonPress: self.buttons |= BTN_BIT[b]
                         else: self.buttons &= ~BTN_BIT[b]
@@ -321,7 +379,6 @@ def main():
     out = subprocess.run(["adb", "-s", serial, "shell", "wm size"], capture_output=True, text=True).stdout
     pw, ph = map(int, re.search(r"Physical size: (\d+)x(\d+)", out).groups())
     tab = Tablet(serial)
-    if not tab.kbd_ready.is_set(): print("edgeshare: warning, keyboard not set up", file=sys.stderr)
     if "--ping" in sys.argv:
         r = [tab.ping_ms() for _ in range(20) if not time.sleep(0.1)]
         print("idle link (ping every 100ms): ", " ".join("%.0f" % x for x in r))

@@ -4,7 +4,8 @@
 
 Push the cursor off the right edge of the laptop screen and it continues on the tablet.
 Push it off the tablet's left edge and it comes back to the laptop at the same height.
-Your keyboard follows the cursor.
+Your keyboard follows the cursor, and **Ctrl + scroll wheel** pinch-zooms on the tablet
+(maps, photos, games like Clash of Clans).
 
 Windows has this (Xiaomi Interconnectivity, Samsung Multi Control), and Linux has
 Barrier / Deskflow / Input Leap for PC-to-PC, but none of those can drive an Android
@@ -21,14 +22,17 @@ It should work on most Android 11+ tablets.
 ## How it works
 
 1. A shell running on the tablet through Wireless debugging (`adb shell`) opens `/dev/uhid`, which
-   the shell user is allowed to write, and creates a virtual USB mouse and USB keyboard. Android
+   the shell user is allowed to write, and creates a virtual USB mouse, USB keyboard and 2-finger touchscreen. Android
    treats them like real plugged-in devices, and they disappear when edgeshare exits.
 2. On the laptop, edgeshare watches the cursor. When it hits the right edge, edgeshare grabs the
    mouse and keyboard (X11) and streams movement, clicks, scrolling and keys to the virtual devices.
 3. To know when you reach the tablet's left edge, edgeshare predicts the tablet cursor position
-   from the movements it sent. Near the edge, it also corrects the prediction with the real position
-   that Android reports in `dumpsys input`, and learns the tablet's pointer gain as it goes.
-4. A small keepalive every 20 ms stops the tablet's Wi-Fi from dozing while you use it, which
+   from the movements it sent, and corrects it with the real position that Android reports in
+   `dumpsys input` (about twice a second, faster near the edge). It only switches back when a recent
+   real reading confirms you are at the edge, and it learns the tablet's pointer gain as it goes.
+4. Ctrl + scroll sends a real two-finger pinch at the cursor through the virtual touchscreen,
+   so zoom works in any app that supports pinch.
+5. A small keepalive every 20 ms stops the tablet's Wi-Fi from dozing while you use it, which
    halves the latency spikes.
 
 ## Requirements
@@ -66,6 +70,7 @@ share
 |---|---|
 | Go to the tablet | Move the cursor off the laptop's **right** edge |
 | Come back | Push off the tablet's **left** edge |
+| Zoom in / out | **Ctrl + scroll** up / down |
 | Force the mouse back | **Ctrl+Alt+Esc** |
 | Quit | **Ctrl+C** in the terminal |
 | Change tablet speed | `EDGE_SPEED=0.6 share` (default 0.45, higher is faster) |
@@ -80,6 +85,7 @@ and run `share` again. edgeshare finds the tablet's new port by itself.
 ## Known limitations
 
 - The tablet is assumed to be to the **right** of the laptop, and only one laptop screen is supported.
+- After a pinch, Android hides the mouse cursor until you move the mouse again.
 - While edgeshare runs, Android sees a hardware keyboard, so the on-screen keyboard may not pop up.
 - Laptop media and brightness keys aren't forwarded to the tablet.
 - Phone hotspots add latency spikes; a normal router (5 GHz) works best.
