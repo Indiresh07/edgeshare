@@ -52,7 +52,7 @@ It should work on most Android 11+ tablets.
 
 ```bash
 adb pair <IP:PORT shown in the pairing popup> <6-digit code>
-git clone https://github.com/<you>/edgeshare && cd edgeshare
+git clone https://github.com/Indiresh07/edgeshare && cd edgeshare
 ./install.sh            # copies edgeshare to ~/.local/bin/share
 ```
 
