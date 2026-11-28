@@ -9,6 +9,8 @@ Zoom (pinch) on the tablet: Ctrl + scroll wheel.
 Nothing is installed on the tablet: a virtual USB mouse/keyboard is created
 through /dev/uhid over the Wireless-debugging adb shell, and removed on exit.
 """
+from contextlib import ExitStack
+
 import ctypes as C, ctypes.util, os, queue, re, select, struct, subprocess, sys, threading, time
 
 SPEED = float(os.environ.get("EDGE_SPEED", "0.45"))   # tablet counts per laptop pixel
@@ -38,6 +40,7 @@ while IFS= read -r l; do
     ON) touch $F; rm -f $S;;
     SLOW) touch $S; rm -f $F;;
     OFF) rm -f $F $S;;
+    ACK\ *) echo "$l";;
     PING) echo PONG;;
   esac
 done
@@ -82,6 +85,9 @@ class Tablet:
                                   text=True, bufsize=1)
         self.lock = threading.Lock()
         self.pong = threading.Event()
+        self.last_input = 0.0
+        self.next_sample = 0.0
+        self.input_ack = (0.0, float("inf"))
         self.on_pos = None
         self.mods = 0; self.held = []
         threading.Thread(target=self._reader, daemon=True).start()
@@ -89,9 +95,16 @@ class Tablet:
         self.line("C" + esc(uhid_create("edgeshare-kbd", KBD_RD, 0x7ab2)))
         self.line("T" + esc(uhid_create("edgeshare-touch", TOUCH_RD, 0x7ab3)))
 
-    def line(self, s):
+    def line(self, s, input_report=False):
         try:
             with self.lock:
+                if input_report:
+                    now = time.monotonic()
+                    self.last_input = now
+                    if now >= self.next_sample:
+                        # The echo follows the HID write on the same ordered shell.
+                        s += f"\nACK {now}"
+                        self.next_sample = now + 0.15
                 self.p.stdin.write(s + "\n"); self.p.stdin.flush()
         except (BrokenPipeError, OSError, ValueError):
             print("edgeshare: lost connection to the tablet", file=sys.stderr)
@@ -102,6 +115,9 @@ class Tablet:
         for l in self.p.stdout:
             l = l.strip()
             if l == "PONG": self.pong.set()
+            elif l.startswith("ACK "):
+                sent = float(l[4:])
+                self.input_ack = (sent, time.monotonic() - sent)
             elif l.startswith("port="): orient = int(l[-1])
             elif l.startswith("MOUSE") and pos is None:
                 m = re.search(r"\(([\d.]+), ([\d.]+)\)", l)
@@ -114,7 +130,7 @@ class Tablet:
 
     def mouse(self, dx=0, dy=0, buttons=0, wheel=0):
         dx = max(-32767, min(32767, int(dx))); dy = max(-32767, min(32767, int(dy)))
-        self.line("M" + esc(struct.pack("<IHBhhb", 12, 6, buttons, dx, dy, wheel)))
+        self.line("M" + esc(struct.pack("<IHBhhb", 12, 6, buttons, dx, dy, wheel)), input_report=True)
 
     def key(self, code, down):
         if code in MODS:
@@ -126,7 +142,7 @@ class Tablet:
             if down and u not in self.held and len(self.held) < 6: self.held.append(u)
             elif not down and u in self.held: self.held.remove(u)
         rep = bytes([self.mods, 0] + self.held + [0] * (6 - len(self.held)))
-        self.line("C" + esc(struct.pack("<IH", 12, 8) + rep))
+        self.line("C" + esc(struct.pack("<IH", 12, 8) + rep), input_report=True)
 
     def touch(self, fingers):
         """fingers: list of up to 2 (x, y) in 0..32767 device units; [] = all lifted"""
@@ -138,7 +154,7 @@ class Tablet:
             else:
                 rep += struct.pack("<BBHH", 0, i, 0, 0)
         rep += bytes([len(fingers)])
-        self.line("T" + esc(struct.pack("<IH", 12, len(rep)) + rep))
+        self.line("T" + esc(struct.pack("<IH", 12, len(rep)) + rep), input_report=True)
 
     def ping_ms(self):
         self.pong.clear(); t = time.perf_counter(); self.line("PING")
@@ -161,6 +177,10 @@ X.XOpenDisplay.argtypes = [C.c_char_p]
 for fn, args in [("XDefaultRootWindow", [C.c_void_p]), ("XCreatePixmap", [C.c_void_p, C.c_ulong, C.c_uint, C.c_uint, C.c_uint]),
                  ("XCreatePixmapCursor", [C.c_void_p, C.c_ulong, C.c_ulong, C.c_void_p, C.c_void_p, C.c_uint, C.c_uint])]:
     getattr(X, fn).restype = C.c_ulong; getattr(X, fn).argtypes = args
+X.XInternAtom.argtypes = [C.c_void_p, C.c_char_p, C.c_int]
+X.XInternAtom.restype = C.c_ulong
+X.XGetSelectionOwner.argtypes = [C.c_void_p, C.c_ulong]
+X.XGetSelectionOwner.restype = C.c_ulong
 X.XQueryPointer.argtypes = [C.c_void_p, C.c_ulong] + [C.c_void_p] * 7
 X.XWarpPointer.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_int, C.c_int]
 X.XGrabPointer.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_uint, C.c_int, C.c_int, C.c_ulong, C.c_ulong, C.c_ulong]
@@ -191,7 +211,7 @@ class Share:
         self.ax = self.ay = 0.0                  # fractional count accumulators
         self.buttons = 0; self.keys = set()
         self.recent = []                         # (time, dx_px, dy_px) sent, for prediction
-        self.polling = 0; self.last_send = 0.0
+        self.polling = 0
         self.real = (0.0, 1e9)   # (time, lx) of last real reading
         self.prev_read = None; self.skip_until = 0.0
         self.plock = threading.Lock()
@@ -205,7 +225,7 @@ class Share:
     def _keepalive(self):                        # keep tablet Wi-Fi radio awake while in use
         while True:
             time.sleep(0.02)
-            if self.on_tablet and time.monotonic() - self.last_send > 0.02:
+            if self.on_tablet and time.monotonic() - self.t.last_input > 0.02:
                 self.t.line("H")
 
     def to_touch(self, lx, ly):                  # tablet logical px -> touchscreen units
@@ -225,7 +245,7 @@ class Share:
                 d = a + (b - a) * i / steps
                 self.t.touch([self.to_touch(cx - d, cy), self.to_touch(cx + d, cy)])
                 time.sleep(0.008)
-            self.t.touch([]); self.last_send = time.monotonic()
+            self.t.touch([])
             time.sleep(0.03)
 
     def set_polling(self, mode):                 # 0 off, 1 slow (far from edge), 2 fast
@@ -265,7 +285,7 @@ class Share:
         x, y = C.c_int(), C.c_int()
         X.XQueryPointer(self.d, self.root, C.byref(r), C.byref(c), C.byref(x), C.byref(y),
                         C.byref(wx), C.byref(wy), C.byref(m))
-        return x.value, y.value
+        return x.value, y.value, bool(m.value & (1 << 8))  # X11 Button1Mask
 
     def enter(self, y):
         mask = (1 << 2) | (1 << 3) | (1 << 6)
@@ -307,7 +327,7 @@ class Share:
         sx, sy = int(self.ax), int(self.ay)
         self.ax -= sx; self.ay -= sy
         if sx or sy:
-            self.t.mouse(sx, sy, self.buttons); self.last_send = time.monotonic()
+            self.t.mouse(sx, sy, self.buttons)
             with self.plock: back = self._predict(sx, sy)
             if back: self.leave()
             else: self.set_polling(2 if self.lx < 500 else 1)   # read real position often near the edge
@@ -325,18 +345,38 @@ class Share:
         confirmed = time.monotonic() - rt < 0.5 and rlx < 400
         return not self.buttons and ((self.overshoot > RETURN_PUSH and confirmed) or self.overshoot > 600)
 
+    def tablet_input_state(self):
+        return (self.t.last_input, self.t.input_ack) if self.on_tablet else None
+
     def run(self):
         fd = X.XConnectionNumber(self.d); ev = XEvent(); prev_x = 0
         print("edgeshare: running. Push the cursor off the RIGHT edge to use the tablet."
               " Ctrl+Alt+Esc = come back. Ctrl+C here = quit.", flush=True)
+        try:
+            from drop_target import DropTarget
+            target = DropTarget(self.t.serial, self.W, self.H, DEAD_TOP, DEAD_BOTTOM,
+                                self.tablet_input_state)
+            drag_selection = X.XInternAtom(self.d, b"XdndSelection", 0)
+        except (ImportError, ValueError) as exc:
+            target = None
+            print(f"edgeshare: file drops unavailable ({exc}). Mouse and keyboard sharing is active.",
+                  file=sys.stderr, flush=True)
         while True:
             if not self.on_tablet:
-                x, y = self.query()
-                if x >= self.W - 1 and prev_x < self.W - 1 and DEAD_TOP <= y < self.H - DEAD_BOTTOM:
+                x, y, held = self.query()
+                if target is not None:
+                    dragging = held and bool(X.XGetSelectionOwner(self.d, drag_selection))
+                    target.update(x, y, dragging)
+                if (not held and prev_x < self.W - 1 <= x
+                        and DEAD_TOP <= y < self.H - DEAD_BOTTOM):
                     self.enter(y)
                 prev_x = x
                 if not self.on_tablet: time.sleep(0.003); continue
-            select.select([fd], [], [], 0.05)
+            elif target is not None:
+                target.update(-1, -1, False)
+            # Xlib may already have read a batch of events from the socket.
+            if not X.XPending(self.d):
+                select.select([fd], [], [], 0.05)
             while self.on_tablet and X.XPending(self.d):
                 X.XNextEvent(self.d, C.byref(ev)); e = ev.e
                 if e.type == MotionNotify: self.motion(e.x_root, e.y_root)
@@ -385,8 +425,17 @@ def main():
         r = [tab.ping_ms() for _ in range(200)]
         r.sort(); print("busy link: median %.0f ms, 90%% under %.0f ms, worst %.0f ms" % (r[100], r[180], r[-1]))
         return
-    try: Share(tab, (pw, ph)).run()
-    except KeyboardInterrupt: pass
+    share = Share(tab, (pw, ph))
+    try:
+        from receive import receive_from_tablet
+        with ExitStack() as session:
+            try:
+                session.enter_context(receive_from_tablet(serial, share.tablet_input_state))
+            except (OSError, ValueError) as error:
+                print(f"edgeshare: tablet-to-laptop receiver unavailable: {error}", file=sys.stderr)
+            share.run()
+    except KeyboardInterrupt:
+        pass
 
 if __name__ == "__main__":
     main()

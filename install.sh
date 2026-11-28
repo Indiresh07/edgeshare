@@ -2,9 +2,11 @@
 # Installs edgeshare as the `share` command in ~/.local/bin
 set -e
 mkdir -p ~/.local/bin ~/.local/opt/edgeshare
-cp "$(dirname "$0")/edgeshare.py" ~/.local/opt/edgeshare/edgeshare.py
+src=$(dirname "$0")
+cp "$src/edgeshare.py" "$src/drop_target.py" "$src/transfer.py" "$src/receive.py" "$src/receive.html" ~/.local/opt/edgeshare/
 cat > ~/.local/bin/share <<'EOS'
 #!/bin/bash
+export PATH="$HOME/.local/bin:$PATH"
 exec python3 ~/.local/opt/edgeshare/edgeshare.py "$@"
 EOS
 chmod +x ~/.local/bin/share

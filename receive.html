@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>EdgeShare · Send to laptop</title>
+<style>
+* { box-sizing: border-box }
+body { max-width: 46rem; margin: auto; padding: clamp(1rem,4vw,3rem); background: #f6f8fa; color: #183242; font: 1rem/1.5 Roboto, sans-serif }
+h1 { font-size: 1.65rem; margin: 0 0 1rem }
+#target { border: 2px dashed #507889; background: #e5f0f3; border-radius: .75rem; min-height: 10rem; display: grid; align-content: center; text-align: center; padding: 1rem }
+#target.over { background: #c1e5d5; border-color: #146148 }
+#target b { font-size: 1.3rem }
+p { margin: .65rem 0 }
+button, .file { background: white; border: 1px solid #91a5af; border-radius: .4rem; padding: .65rem .9rem; color: inherit; font: inherit }
+#send { background: #185e47; border-color: #185e47; color: white; font-weight: 600 }
+.file { margin-top: .4rem; touch-action: none; user-select: none; cursor: grab; overflow-wrap: anywhere }
+.file.dragging { background: #e5f0f3; border-color: #146148 }
+#status { overflow-wrap: anywhere }
+</style>
+<h1>Send to laptop</h1>
+<div id="target"><b>Drop files here</b><span>Downloads / EdgeShare</span></div>
+<p id="status" role="status">Drag from Files in split screen, or choose files to send from this tablet.</p>
+<input id="picker" type="file" multiple hidden>
+<button id="choose">Choose tablet files</button>
+<button id="send" hidden>Send to laptop</button>
+<div id="sources"></div>
+<script>
+const target = document.querySelector('#target');
+const statusLine = document.querySelector('#status');
+const token = location.hash.slice(1);
+const picker = document.querySelector('#picker');
+const sendButton = document.querySelector('#send');
+const selectedRows = new Map();
+const queue = [];
+let sending = false;
+
+async function post(path, body, headers = {}) {
+  const result = await fetch(path, {
+    method: 'POST', body, headers: {'X-EdgeShare-Session': token, ...headers}
+  });
+  if (!result.ok) {
+    const error = await result.json().catch(() => ({}));
+    throw new Error(error.error || 'Receiver unavailable. Reopen the EdgeShare session.');
+  }
+  return result.json();
+}
+async function send(file) {
+  const started = await post('/start', JSON.stringify({name: file.name, size: file.size}));
+  let offset = 0, limit = started.limit;
+  try {
+    for (;;) {
+      const end = Math.min(offset + limit, file.size);
+      const reply = await post('/block/' + started.key, file.slice(offset, end), {'X-Offset': String(offset)});
+      if (reply.saved) return reply.saved;
+      offset = end;
+      limit = reply.limit;
+      statusLine.textContent = file.name + ' · ' + Math.floor(100 * offset / file.size) + '%';
+    }
+  } catch (error) {
+    await post('/cancel/' + started.key, '').catch(() => {});
+    throw error;
+  }
+}
+async function enqueue(files) {
+  queue.push(...files);
+  if (sending) return;
+  sending = true;
+  const failed = [];
+  while (queue.length) {
+    const file = queue.shift();
+    statusLine.textContent = 'Sending ' + file.name;
+    try {
+      statusLine.textContent = 'Saved on laptop: ' + await send(file);
+    } catch (error) {
+      failed.push(file.name + ' · ' + error.message);
+    }
+  }
+  if (failed.length) statusLine.textContent = 'Could not send: ' + failed.join('; ');
+  sending = false;
+}
+window.addEventListener('dragover', event => event.preventDefault());
+window.addEventListener('drop', event => event.preventDefault());
+target.addEventListener('dragover', event => {
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'copy';
+  target.classList.add('over');
+});
+target.addEventListener('dragleave', () => target.classList.remove('over'));
+target.addEventListener('drop', event => {
+  event.preventDefault();
+  target.classList.remove('over');
+  const files = Array.from(event.dataTransfer.files);
+  if (files.length) enqueue(files);
+  else statusLine.textContent = 'This app did not provide a file. Use Choose tablet files, then tap Send to laptop.';
+});
+function updateSendButton() {
+  const count = selectedRows.size;
+  sendButton.hidden = count === 0;
+  sendButton.textContent = count > 1 ? 'Send ' + count + ' files to laptop' : 'Send to laptop';
+}
+function sendSelected(files) {
+  for (const file of files) {
+    selectedRows.get(file).remove();
+    selectedRows.delete(file);
+  }
+  updateSendButton();
+  if (files.length) enqueue(files);
+}
+sendButton.onclick = () => sendSelected(Array.from(selectedRows.keys()));
+document.querySelector('#choose').onclick = () => picker.click();
+picker.onchange = () => {
+  const sources = document.querySelector('#sources');
+  if (!picker.files.length) return;
+  sources.replaceChildren();
+  selectedRows.clear();
+  for (const file of picker.files) {
+    const row = document.createElement('div');
+    row.className = 'file';
+    row.textContent = file.name;
+    row.onpointerdown = event => {
+      if (event.button !== 0 || !event.isPrimary) return;
+      row.setPointerCapture(event.pointerId);
+      row.classList.add('dragging');
+    };
+    function overTarget(event) {
+      const hit = document.elementFromPoint(event.clientX, event.clientY);
+      return hit && target.contains(hit);
+    }
+    row.onpointermove = event => {
+      if (row.hasPointerCapture(event.pointerId)) target.classList.toggle('over', !!overTarget(event));
+    };
+    row.onpointerup = event => {
+      if (row.hasPointerCapture(event.pointerId) && overTarget(event)) {
+        target.classList.remove('over');
+        sendSelected([file]);
+      }
+    };
+    row.onlostpointercapture = () => {
+      row.classList.remove('dragging');
+      target.classList.remove('over');
+    };
+    selectedRows.set(file, row);
+    sources.append(row);
+  }
+  updateSendButton();
+  picker.value = '';
+};
+</script>
+</html>
